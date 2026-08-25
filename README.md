@@ -1,54 +1,81 @@
-# GPS Viewer
+# Combine Harvest GPS Viewer
 
-一个本地运行的 Python GPS Viewer，支持：
+A lightweight, local GPS visualization application built with Python, Dash, and Plotly. It is designed for inspecting combine-harvester GPS records without requiring MATLAB or uploading data to an external service.
 
-- 按日期选择并同时显示多天轨迹；
-- 选择或上传 `.h5`、`.hdf5`、`.csv`、`.log`、`.txt` GPS 文件；
-- 标出超过 60 秒的数据缺口；
-- 单日轨迹播放、暂停、拖动、重播和倍速播放；
-- 自动跳过完全无 GPS 数据的长时间区间，同时显示跳过说明。
+## Features
 
-## 安装
+- Select one or more dates and display multiple days of GPS tracks together.
+- Select or upload `.h5`, `.hdf5`, `.csv`, `.log`, and `.txt` GPS files.
+- Switch between a street map and satellite imagery.
+- Mark data gaps longer than 60 seconds on both the map and timeline.
+- Play, pause, scrub, replay, and change the playback speed for a single day.
+- Skip intervals with no GPS observations during playback while clearly reporting the skipped interval.
+- Keep the user's map zoom and position while playback is running.
+- Display each day's total time span in the date selectors.
+- Show a speed heatmap calculated from consecutive GPS observations.
 
-建议使用 Python 3.11 或 3.12：
+## Installation
+
+Python 3.11 or 3.12 is recommended.
 
 ```powershell
-cd E:\WM4Tractor\gps-viewer
+git clone https://github.com/HowardQIN9/Combine_Harvest_GPS_viz.git
+cd Combine_Harvest_GPS_viz
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install -r requirements.txt
 ```
 
-## 启动
+## Running the Viewer
 
-双击 `start_viewer.bat`，或者运行：
+On Windows, double-click `start_viewer.bat`, or run:
 
 ```powershell
 python app.py
 ```
 
-然后打开 <http://127.0.0.1:8050>。
+Then open <http://127.0.0.1:8050> in a browser.
 
-默认扫描 `..\isoblue_6088_full\gps`。也可以指定其他数据目录：
+By default, the application scans `../isoblue_6088_full/gps`. To use another directory:
 
 ```powershell
 python app.py --data-dir D:\gps-data
 ```
 
-Unix 时间戳默认转换为 `America/New_York`。如需改变：
+Satellite imagery requires an internet connection. GPS files remain on the local computer.
+
+## Time Zone
+
+Unix timestamps are converted to `America/New_York` by default. Set a different time zone before starting the application if needed:
 
 ```powershell
 $env:GPS_VIEWER_TIMEZONE = "America/Denver"
 python app.py
 ```
 
-## 文件字段
+## Required GPS Fields
 
-读取层会自动识别常见字段别名。最少需要：
+The loader recognizes common field aliases. Each input file must contain:
 
-- 时间：`ts`、`timestamp`、`time`、`gpsTimeAsUnixTimeInS` 等；
-- 纬度：`lat`、`latitude`、`lats`；
-- 经度：`lon`、`longitude`、`lons`。
+- Time: `ts`, `timestamp`, `time`, `datetime`, `gpsTimeAsUnixTimeInS`, or a supported equivalent.
+- Latitude: `lat`, `latitude`, `lats`, or a supported equivalent.
+- Longitude: `lon`, `longitude`, `lons`, or a supported equivalent.
 
-速度、航向和海拔是可选字段。
+Speed, heading, and altitude fields are optional.
 
+## Speed Heatmap
+
+Heatmap speed is calculated independently for each date and source file:
+
+1. Sort observations by timestamp.
+2. Calculate the Haversine distance between consecutive coordinates.
+3. Divide distance by elapsed time to obtain meters per second.
+4. Exclude non-positive intervals, gaps longer than 60 seconds, and implausible speeds above 60 m/s.
+
+The color scale is capped at the 98th percentile so isolated high values do not hide variation in normal operating speeds. Hover labels show both m/s and km/h.
+
+## Tests
+
+```powershell
+python -m pytest -q
+```
