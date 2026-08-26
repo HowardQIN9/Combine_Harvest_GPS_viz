@@ -8,7 +8,7 @@ from collections import OrderedDict
 from pathlib import Path
 
 import pandas as pd
-from dash import Dash, Input, Output, State, ctx, dcc, html, no_update
+from dash import Dash, Input, Output, Patch, State, ctx, dcc, html, no_update
 
 from .data import (
     catalog_date_map,
@@ -24,12 +24,15 @@ from .figures import (
     build_playback_map,
     build_speed_heatmap,
     build_static_map,
+    calculate_track_speed,
     empty_figure,
     format_duration,
+    playback_trace_updates,
 )
 
 
 GAP_THRESHOLD_SECONDS = 60.0
+PLAYBACK_INTERVAL_MS = 500
 MAP_CONFIG = {
     "displaylogo": False,
     "scrollZoom": True,
@@ -84,6 +87,17 @@ def _slider_marks(start: pd.Timestamp, end: pd.Timestamp) -> dict[int, str]:
     }
 
 
+def _manual_scrub_started(
+    drag_position: float | None,
+    committed_position: float | None,
+    timer_disabled: bool,
+) -> bool:
+    """Distinguish a real pointer drag from Slider value synchronization."""
+    if timer_disabled or drag_position is None or committed_position is None:
+        return False
+    return abs(float(drag_position) - float(committed_position)) >= 0.5
+
+
 def _day_options(frame: pd.DataFrame, all_days: list[str] | None = None) -> list[dict[str, str]]:
     """Add each loaded day's full time span to dropdown labels."""
     spans = {
@@ -131,7 +145,7 @@ def create_app(data_dir: Path | str | None = None) -> Dash:
         children=[
             dcc.Store(id="dataset-key"),
             dcc.Store(id="playback-map-view"),
-            dcc.Interval(id="playback-timer", interval=250, disabled=True),
+            dcc.Interval(id="playback-timer", interval=PLAYBACK_INTERVAL_MS, disabled=True),
             html.Header(
                 [
                     html.Div([html.H1("GPS Viewer"), html.P("Multi-day track overview and single-day playback")]),
@@ -303,6 +317,7 @@ def create_app(data_dir: Path | str | None = None) -> Dash:
                                 max=0,
                                 value=0,
                                 step=1,
+                                updatemode="mouseup",
                                 marks={0: ""},
                                 tooltip={"placement": "bottom", "always_visible": False},
                             ),
@@ -390,6 +405,7 @@ def create_app(data_dir: Path | str | None = None) -> Dash:
 
             if frame.empty:
                 raise ValueError("The selected data contain no valid time, latitude, and longitude records.")
+            frame = calculate_track_speed(frame, GAP_THRESHOLD_SECONDS)
             key = cache.put(frame)
             gaps = detect_gaps(frame, GAP_THRESHOLD_SECONDS)
             days = sorted(frame["day"].unique())
@@ -464,6 +480,7 @@ def create_app(data_dir: Path | str | None = None) -> Dash:
         Input("play-button", "n_clicks"),
         Input("reset-button", "n_clicks"),
         Input("speed-selector", "value"),
+        Input("playback-slider", "drag_value"),
         State("playback-slider", "value"),
         State("playback-timer", "disabled"),
         State("playback-event", "children"),
@@ -475,6 +492,7 @@ def create_app(data_dir: Path | str | None = None) -> Dash:
         _play_clicks: int,
         _reset_clicks: int,
         speed: int,
+        _drag_position: float | None,
         position: float | None,
         timer_disabled: bool,
         current_event: str | None,
@@ -490,6 +508,22 @@ def create_app(data_dir: Path | str | None = None) -> Dash:
         duration = max(0, int((end - start).total_seconds()))
         trigger = ctx.triggered_id
 
+        if trigger == "playback-slider":
+            if not _manual_scrub_started(
+                _drag_position,
+                position,
+                timer_disabled,
+            ):
+                return (no_update,) * 7
+            return (
+                no_update,
+                no_update,
+                no_update,
+                no_update,
+                True,
+                "▶ Play",
+                "Playback paused while scrubbing.",
+            )
         if trigger in {"dataset-key", "playback-day"} or position is None:
             return 0, duration, 0, _slider_marks(start, end), True, "▶ Play", ""
         if trigger == "play-button":
@@ -498,7 +532,10 @@ def create_app(data_dir: Path | str | None = None) -> Dash:
         if trigger == "reset-button":
             return 0, duration, 0, _slider_marks(start, end), True, "▶ Play", "Returned to the start of the day."
         if trigger == "playback-timer" and not timer_disabled:
-            next_position = min(float(position) + 0.25 * int(speed or 1), duration)
+            next_position = min(
+                float(position) + PLAYBACK_INTERVAL_MS / 1000 * int(speed or 1),
+                duration,
+            )
             event = current_event or ""
             global_gaps = detect_global_gaps(day_frame, GAP_THRESHOLD_SECONDS)
             for gap in global_gaps.itertuples(index=False):
@@ -538,6 +575,7 @@ def create_app(data_dir: Path | str | None = None) -> Dash:
         Input("playback-slider", "value"),
         Input("basemap-selector", "value"),
         State("playback-map-view", "data"),
+        State("playback-map", "figure"),
     )
     def update_playback_map(
         dataset_key: str | None,
@@ -545,6 +583,7 @@ def create_app(data_dir: Path | str | None = None) -> Dash:
         position: float | None,
         basemap: str,
         map_view: dict | None,
+        current_figure: dict | None,
     ):
         frame = cache.get(dataset_key)
         if frame is None or not day:
@@ -562,11 +601,45 @@ def create_app(data_dir: Path | str | None = None) -> Dash:
                     f"{gap.end_time:%H:%M:%S}. The last known position is retained while scrubbing."
                 )
                 break
+        selected_basemap = basemap or "street"
+        figure_meta = ((current_figure or {}).get("layout", {}).get("meta") or {})
+        can_patch = (
+            ctx.triggered_id == "playback-slider"
+            and figure_meta.get("playback_day") == day
+            and figure_meta.get("basemap") == selected_basemap
+        )
+        if can_patch:
+            dynamic = playback_trace_updates(
+                day_frame,
+                current,
+                GAP_THRESHOLD_SECONDS,
+            )
+            figure_patch = Patch()
+            for index, trace in enumerate((current_figure or {}).get("data", [])):
+                trace_meta = trace.get("meta") or {}
+                source = str(trace_meta.get("source", ""))
+                source_update = dynamic.get(source)
+                if not source_update:
+                    continue
+                if trace_meta.get("role") == "speed-bin":
+                    bin_index = int(trace_meta.get("bin", 0))
+                    bin_values = source_update["speed_bins"][bin_index]
+                    figure_patch["data"][index]["lat"] = bin_values["lat"]
+                    figure_patch["data"][index]["lon"] = bin_values["lon"]
+                elif trace_meta.get("role") == "current":
+                    figure_patch["data"][index]["lat"] = source_update["current_lat"]
+                    figure_patch["data"][index]["lon"] = source_update["current_lon"]
+                    figure_patch["data"][index]["text"] = source_update["current_text"]
+            return (
+                figure_patch,
+                current.strftime("%Y-%m-%d %H:%M:%S"),
+                gap_message,
+            )
         figure = build_playback_map(
             day_frame,
             current,
             GAP_THRESHOLD_SECONDS,
-            basemap=basemap or "street",
+            basemap=selected_basemap,
         )
         if map_view and map_view.get("day") == day:
             apply_map_relayout(figure, map_view.get("relayout"))

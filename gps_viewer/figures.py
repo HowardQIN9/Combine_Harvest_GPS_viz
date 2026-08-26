@@ -24,6 +24,20 @@ DAY_COLORS = [
 ]
 GAP_COLOR = "#f59e0b"
 CURRENT_POSITION_COLOR = "#ef4444"
+SPEED_COLORSCALE = "RdYlGn"
+SPEED_SCALE_MAX_MPS = 10.0
+SPEED_BIN_COLORS = [
+    "#a50026",
+    "#d73027",
+    "#f46d43",
+    "#fdae61",
+    "#fee08b",
+    "#d9ef8b",
+    "#a6d96a",
+    "#66bd63",
+    "#1a9850",
+    "#006837",
+]
 SATELLITE_TILES = (
     "https://server.arcgisonline.com/ArcGIS/rest/services/"
     "World_Imagery/MapServer/tile/{z}/{y}/{x}"
@@ -85,6 +99,138 @@ def _hover_text(group: pd.DataFrame) -> list[str]:
             group["source"], group["ts"], speed, group["lat"], group["lon"]
         )
     ]
+
+
+def _segmented_trace_values(
+    group: pd.DataFrame,
+    threshold_seconds: float,
+    point_limit: int,
+    include_hover: bool = False,
+) -> tuple[list[float | None], list[float | None], list[str | None]]:
+    """Sample one source into a single trace while retaining gap breaks."""
+    if group.empty:
+        return [], [], []
+    latitude: list[float | None] = []
+    longitude: list[float | None] = []
+    hover: list[str | None] = []
+    total_points = max(1, len(group))
+    for segment in _segments(group, threshold_seconds):
+        budget = max(2, int(round(point_limit * len(segment) / total_points)))
+        sampled = _sample(segment, budget)
+        latitude.extend(sampled["lat"].astype(float).tolist())
+        longitude.extend(sampled["lon"].astype(float).tolist())
+        if include_hover:
+            hover.extend(_hover_text(sampled))
+        else:
+            hover.extend([None] * len(sampled))
+        latitude.append(None)
+        longitude.append(None)
+        hover.append(None)
+    if latitude:
+        latitude.pop()
+        longitude.pop()
+        hover.pop()
+    return latitude, longitude, hover
+
+
+def _with_calculated_speed(
+    frame: pd.DataFrame,
+    threshold_seconds: float,
+) -> pd.DataFrame:
+    if "calculated_speed_mps" in frame.columns:
+        return frame
+    return calculate_track_speed(frame, threshold_seconds)
+
+
+def _speed_scale_max(_frame: pd.DataFrame) -> float:
+    """Return the shared fixed scale used by every speed visualization."""
+    return SPEED_SCALE_MAX_MPS
+
+
+def _speed_bin_trace_values(
+    group: pd.DataFrame,
+    threshold_seconds: float,
+    point_limit: int,
+    scale_max: float,
+) -> list[dict[str, list[object]]]:
+    """Split traveled line segments into stable red-to-green speed bins."""
+    bins = [
+        {"lat": [], "lon": []}
+        for _ in SPEED_BIN_COLORS
+    ]
+    if group.empty:
+        return bins
+    total_points = max(1, len(group))
+    for segment in _segments(group, threshold_seconds):
+        budget = max(2, int(round(point_limit * len(segment) / total_points)))
+        sampled = _sample(segment, budget)
+        if len(sampled) < 2:
+            continue
+        for position in range(1, len(sampled)):
+            speed = sampled["calculated_speed_mps"].iloc[position]
+            if pd.isna(speed):
+                continue
+            bin_index = min(
+                len(SPEED_BIN_COLORS) - 1,
+                int(max(0.0, float(speed)) / scale_max * len(SPEED_BIN_COLORS)),
+            )
+            target = bins[bin_index]
+            target["lat"].extend(
+                [
+                    float(sampled["lat"].iloc[position - 1]),
+                    float(sampled["lat"].iloc[position]),
+                    None,
+                ]
+            )
+            target["lon"].extend(
+                [
+                    float(sampled["lon"].iloc[position - 1]),
+                    float(sampled["lon"].iloc[position]),
+                    None,
+                ]
+            )
+    for target in bins:
+        if target["lat"]:
+            target["lat"].pop()
+            target["lon"].pop()
+    return bins
+
+
+def playback_trace_updates(
+    frame: pd.DataFrame,
+    current_time: pd.Timestamp,
+    threshold_seconds: float = 60.0,
+) -> dict[str, dict[str, object]]:
+    """Return only the changing playback trace values for each source."""
+    calculated = _with_calculated_speed(frame, threshold_seconds)
+    scale_max = _speed_scale_max(calculated)
+    updates: dict[str, dict[str, object]] = {}
+    for source, group in calculated.groupby("source", sort=True):
+        traveled = group[group["ts"] <= current_time]
+        speed_bins = _speed_bin_trace_values(
+            traveled,
+            threshold_seconds,
+            point_limit=2000,
+            scale_max=scale_max,
+        )
+        if traveled.empty:
+            current_latitude: list[object] = []
+            current_longitude: list[object] = []
+            current_hover: list[object] = []
+        else:
+            current = traveled.iloc[-1]
+            current_latitude = [float(current["lat"])]
+            current_longitude = [float(current["lon"])]
+            current_hover = [
+                f"{source}<br>{current['ts']:%Y-%m-%d %H:%M:%S}<br>Current position"
+            ]
+        updates[str(source)] = {
+            "speed_bins": speed_bins,
+            "current_lat": current_latitude,
+            "current_lon": current_longitude,
+            "current_text": current_hover,
+        }
+    return updates
 
 
 def _add_gap_traces(figure: go.Figure, gaps: pd.DataFrame) -> None:
@@ -252,64 +398,91 @@ def build_playback_map(
     if frame.empty:
         return empty_figure("No GPS data are available for this date")
     figure = go.Figure()
-    sources = sorted(frame["source"].unique())
-    source_colors = {source: DAY_COLORS[index % len(DAY_COLORS)] for index, source in enumerate(sources)}
-
-    for (source, group) in frame.groupby("source", sort=True):
-        for segment in _segments(group, threshold_seconds):
-            sampled = _sample(segment, 2500)
+    speed_frame = _with_calculated_speed(frame, threshold_seconds)
+    scale_max = _speed_scale_max(speed_frame)
+    dynamic = playback_trace_updates(speed_frame, current_time, threshold_seconds)
+    for source, group in speed_frame.groupby("source", sort=True):
+        background_lat, background_lon, _ = _segmented_trace_values(
+            group,
+            threshold_seconds,
+            point_limit=2500,
+        )
+        source_update = dynamic[str(source)]
+        figure.add_trace(
+            go.Scattermapbox(
+                lat=background_lat,
+                lon=background_lon,
+                mode="lines",
+                line={"width": 2, "color": "#94a3b8"},
+                opacity=0.35,
+                hoverinfo="skip",
+                showlegend=False,
+                meta={"role": "background", "source": str(source)},
+            )
+        )
+        for bin_index, bin_values in enumerate(source_update["speed_bins"]):
             figure.add_trace(
                 go.Scattermapbox(
-                    lat=sampled["lat"],
-                    lon=sampled["lon"],
+                    lat=bin_values["lat"],
+                    lon=bin_values["lon"],
                     mode="lines",
-                    line={"width": 2, "color": "#94a3b8"},
-                    opacity=0.35,
+                    line={"width": 4, "color": SPEED_BIN_COLORS[bin_index]},
                     hoverinfo="skip",
-                    showlegend=False,
-                )
-            )
-
-        traveled = group[group["ts"] <= current_time]
-        for segment in _segments(traveled, threshold_seconds):
-            sampled = _sample(segment, 4000)
-            figure.add_trace(
-                go.Scattermapbox(
-                    lat=sampled["lat"],
-                    lon=sampled["lon"],
-                    mode="lines",
-                    line={"width": 4, "color": source_colors[source]},
-                    text=_hover_text(sampled),
-                    hovertemplate="%{text}<extra></extra>",
-                    name=source,
+                    name=f"{source} speed",
                     legendgroup=source,
                     showlegend=False,
+                    meta={
+                        "role": "speed-bin",
+                        "source": str(source),
+                        "bin": bin_index,
+                    },
                 )
             )
-        if not traveled.empty:
-            current = traveled.iloc[-1]
-            figure.add_trace(
-                go.Scattermapbox(
-                    lat=[current["lat"]],
-                    lon=[current["lon"]],
-                    mode="markers",
-                    marker={"size": 15, "color": CURRENT_POSITION_COLOR},
-                    text=[
-                        f"{source}<br>{current['ts']:%Y-%m-%d %H:%M:%S}<br>Current position"
-                    ],
-                    hovertemplate="%{text}<extra></extra>",
-                    name=source,
-                    legendgroup=source,
-                    showlegend=True,
-                )
+        figure.add_trace(
+            go.Scattermapbox(
+                lat=source_update["current_lat"],
+                lon=source_update["current_lon"],
+                mode="markers",
+                marker={"size": 15, "color": CURRENT_POSITION_COLOR},
+                text=source_update["current_text"],
+                hovertemplate="%{text}<extra></extra>",
+                name=source,
+                legendgroup=source,
+                showlegend=True,
+                meta={"role": "current", "source": str(source)},
             )
+        )
 
-    _add_gap_traces(figure, detect_gaps(frame, threshold_seconds))
+    scale_anchor = speed_frame.iloc[0]
+    figure.add_trace(
+        go.Scattermapbox(
+            lat=[scale_anchor["lat"], scale_anchor["lat"]],
+            lon=[scale_anchor["lon"], scale_anchor["lon"]],
+            mode="markers",
+            marker={
+                "size": 0.1,
+                "color": [0.0, scale_max],
+                "colorscale": SPEED_COLORSCALE,
+                "cmin": 0.0,
+                "cmax": scale_max,
+                "showscale": True,
+                "colorbar": {"title": "Speed (m/s)", "thickness": 14},
+            },
+            opacity=0.01,
+            hoverinfo="skip",
+            showlegend=False,
+            meta={"role": "speed-scale"},
+        )
+    )
+    _add_gap_traces(figure, detect_gaps(speed_frame, threshold_seconds))
     _map_layout(
         figure,
-        frame,
-        uirevision=f"playback-{frame['day'].iloc[0]}",
+        speed_frame,
+        uirevision=f"playback-{speed_frame['day'].iloc[0]}",
         basemap=basemap,
+    )
+    figure.update_layout(
+        meta={"playback_day": str(speed_frame["day"].iloc[0]), "basemap": basemap}
     )
     return figure
 
@@ -360,7 +533,7 @@ def build_speed_heatmap(
     if frame.empty:
         return empty_figure("Load GPS data to calculate speed")
 
-    calculated = calculate_track_speed(frame, threshold_seconds)
+    calculated = _with_calculated_speed(frame, threshold_seconds)
     valid = calculated.dropna(subset=["calculated_speed_mps"])
     if valid.empty:
         return empty_figure("Not enough consecutive GPS points to calculate speed")
@@ -387,7 +560,7 @@ def build_speed_heatmap(
     ]
     sampled = pd.concat(sampled_groups, ignore_index=True)
     speeds = sampled["calculated_speed_mps"].to_numpy(dtype=float)
-    upper = max(1.0, float(np.nanpercentile(valid["calculated_speed_mps"], 98)))
+    upper = _speed_scale_max(valid)
     hover = [
         f"{source}<br>{timestamp:%Y-%m-%d %H:%M:%S}<br>"
         f"Calculated speed {speed:.2f} m/s ({speed * 3.6:.1f} km/h)"
@@ -403,7 +576,7 @@ def build_speed_heatmap(
             marker={
                 "size": 7,
                 "color": speeds,
-                "colorscale": "Turbo",
+                "colorscale": SPEED_COLORSCALE,
                 "cmin": 0,
                 "cmax": upper,
                 "colorbar": {"title": "m/s", "thickness": 14},

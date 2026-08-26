@@ -72,7 +72,7 @@ Heatmap speed is calculated independently for each date and source file:
 3. Divide distance by elapsed time to obtain meters per second.
 4. Exclude non-positive intervals, gaps longer than 60 seconds, and implausible speeds above 60 m/s.
 
-The color scale is capped at the 98th percentile so isolated high values do not hide variation in normal operating speeds. Hover labels show both m/s and km/h.
+The playback map and speed heatmap share a fixed 0–10 m/s color scale so colors are directly comparable across dates and pages. Low speeds are red, middle speeds are yellow, and speeds at or above 10 m/s are green. Heatmap hover labels show both m/s and km/h.
 
 ## Tests
 
